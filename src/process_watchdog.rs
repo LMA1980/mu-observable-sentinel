@@ -6,7 +6,8 @@
 
 use crate::config::SENTINEL_SERVICE_NAME;
 use crate::psi::{is_kernel_thread, parse_proc_stat_details};
-use mu_observable_ipc::OtelLogEntry;
+use mu_ci_isolation::{detect_host_mac_posture, HostMacPosture};
+use mu_observable_ipc::{OtelLogEntry, OtelMetricEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -198,6 +199,61 @@ pub fn runaway_processes_to_logs(
         .collect()
 }
 
+/// Converts [`HostMacPosture`] (active LSMs, Landlock, SELinux enforce, AppArmor profile) into
+/// [`OtelMetricEntry`] gauges for `mu-observable-hub` visibility.
+#[must_use]
+pub fn host_mac_posture_to_metrics(
+    posture: &HostMacPosture,
+    node_id: &str,
+    arch: &str,
+    now_unix_nano: i64,
+) -> Vec<OtelMetricEntry> {
+    let attrs = serde_json::json!({
+        "subsystem": "mac_posture",
+        "active_lsms": posture.active_lsms,
+        "selinux_mounted": posture.selinux_mounted,
+        "apparmor_profile": posture.apparmor_profile,
+    })
+    .to_string();
+
+    let gauges = [
+        ("host.mac.landlock_active", posture.landlock_lsm_active),
+        ("host.mac.selinux_enforcing", posture.selinux_enforcing),
+        ("host.mac.apparmor_active", posture.apparmor_active),
+    ];
+
+    gauges
+        .into_iter()
+        .map(|(metric_name, active)| OtelMetricEntry {
+            timestamp_unix_nano: now_unix_nano,
+            service_name: SENTINEL_SERVICE_NAME.to_string(),
+            node_id: node_id.to_string(),
+            metric_name: metric_name.to_string(),
+            metric_unit: "1".to_string(),
+            value_f64: if active { 1.0 } else { 0.0 },
+            arch: arch.to_string(),
+            cpu_cluster: None,
+            vlen_bits: None,
+            memlock_used_bytes: None,
+            memlock_limit_bytes: None,
+            trace_id: None,
+            span_id: None,
+            attributes_json: attrs.clone(),
+        })
+        .collect()
+}
+
+/// Probes [`detect_host_mac_posture`] and emits host LSM/AppArmor/SELinux telemetry metrics.
+#[must_use]
+pub fn collect_host_mac_metrics(
+    node_id: &str,
+    arch: &str,
+    now_unix_nano: i64,
+) -> Vec<OtelMetricEntry> {
+    let posture = detect_host_mac_posture();
+    host_mac_posture_to_metrics(&posture, node_id, arch, now_unix_nano)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +361,34 @@ mod tests {
         // After cooldown expires for still-running proc_v1, re-alerts once
         let due_expired = tracker.filter_due(&[proc_v1], 310_000, 300_000);
         assert_eq!(due_expired.len(), 1);
+    }
+
+    #[test]
+    fn test_host_mac_posture_to_metrics_emits_lsm_telemetry() {
+        let posture = HostMacPosture {
+            active_lsms: vec!["lockdown".into(), "landlock".into(), "apparmor".into()],
+            landlock_lsm_active: true,
+            selinux_mounted: false,
+            selinux_enforcing: false,
+            apparmor_active: true,
+            apparmor_profile: Some("usr.local.bin.mu-observable-sentinel (enforce)".into()),
+        };
+
+        let metrics = host_mac_posture_to_metrics(&posture, "worker-riscv64", "riscv64gc", 42_000);
+        assert_eq!(metrics.len(), 3);
+        let find_val = |name: &str| {
+            metrics
+                .iter()
+                .find(|m| m.metric_name == name)
+                .unwrap()
+                .value_f64
+        };
+        assert!((find_val("host.mac.landlock_active") - 1.0).abs() < f64::EPSILON);
+        assert!((find_val("host.mac.selinux_enforcing") - 0.0).abs() < f64::EPSILON);
+        assert!((find_val("host.mac.apparmor_active") - 1.0).abs() < f64::EPSILON);
+        assert!(metrics[0].attributes_json.contains("\"mac_posture\""));
+        assert!(metrics[0]
+            .attributes_json
+            .contains("usr.local.bin.mu-observable-sentinel"));
     }
 }

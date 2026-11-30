@@ -2,11 +2,12 @@
 
 use crate::error::SentinelError;
 use mu_ci_isolation::{
+    apply_daemon_self_sandbox, detect_host_mac_posture, DaemonSandboxReport, DaemonSandboxSpec,
     EffectiveSandboxPolicy, IsolationBackend, KernelSandbox, LandlockRuleBuilder,
     NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
 };
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Canonical configuration directory allowlisted for read-only access by `mu-observable-sentinel`.
 pub const DEFAULT_SENTINEL_CONFIG_DIR: &str = "/etc/mu-observable-sentinel";
@@ -24,6 +25,7 @@ pub struct SentinelSandboxConfig {
     pub arch: String,
     pub config_dir: PathBuf,
     pub kmsg_checkpoint_path: Option<PathBuf>,
+    pub tls_dir: Option<PathBuf>,
     pub memlock_limit_kb: u64,
     pub max_pids: u32,
     pub max_memory_mb: u64,
@@ -44,39 +46,72 @@ impl Default for SentinelSandboxConfig {
             arch,
             config_dir: PathBuf::from(DEFAULT_SENTINEL_CONFIG_DIR),
             kmsg_checkpoint_path: None,
+            tls_dir: None,
             memlock_limit_kb: 65_536, // 64 MiB bounded memlock ceiling
             max_pids: 32,
             max_memory_mb: 128,
             max_cpu_cores: 1,
-            enforce_landlock_on_linux: false,
+            enforce_landlock_on_linux: true,
         }
     }
 }
 
-/// Builds the read-only [`EffectiveSandboxPolicy`] for `mu-observable-sentinel` allowlisting
-/// `/proc`, `/sys`, `/dev`, and `/etc/mu-observable-sentinel` with zero writable host paths by default.
+fn normalize_absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        PathBuf::from("/").join(path)
+    }
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+/// Builds the [`EffectiveSandboxPolicy`] for `mu-observable-sentinel` allowlisting
+/// `/proc`, `/sys`, `/dev`, resolver/TLS/journal paths, `/etc/mu-observable-sentinel`,
+/// `/tmp`, and `kmsg_checkpoint_path` parent.
 #[must_use]
 pub fn build_sentinel_sandbox_policy(cfg: &SentinelSandboxConfig) -> EffectiveSandboxPolicy {
-    let mut write_paths = Vec::new();
+    let mut read_paths = vec![
+        normalize_absolute_path(&cfg.config_dir),
+        PathBuf::from("/etc/resolv.conf"),
+        PathBuf::from("/etc/hosts"),
+        PathBuf::from("/etc/ssl"),
+        PathBuf::from("/etc/musentinel"),
+        PathBuf::from("/etc/mu-observable-sentinel"),
+        PathBuf::from("/etc/muobserve-collector/tls"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/dev"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        PathBuf::from("/run/systemd/journal"),
+        PathBuf::from("/var/log/journal"),
+    ];
+    if let Some(ref tls_dir) = cfg.tls_dir {
+        push_unique_path(&mut read_paths, normalize_absolute_path(tls_dir));
+    }
+
+    let mut write_paths = vec![PathBuf::from("/tmp")];
     if let Some(ckpt_path) = &cfg.kmsg_checkpoint_path {
-        if let Some(parent) = ckpt_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            write_paths.push(parent.to_path_buf());
+        let abs_ckpt = normalize_absolute_path(ckpt_path);
+        if let Some(parent) = abs_ckpt.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_unique_path(&mut write_paths, parent.to_path_buf());
         } else {
-            write_paths.push(ckpt_path.clone());
+            push_unique_path(&mut write_paths, abs_ckpt);
         }
     }
     EffectiveSandboxPolicy {
         node_id: cfg.node_id.clone(),
         arch: cfg.arch.clone(),
         backend: SandboxBackendKind::Kernel,
-        read_paths: vec![
-            cfg.config_dir.clone(),
-            PathBuf::from("/proc"),
-            PathBuf::from("/sys"),
-            PathBuf::from("/dev"),
-            PathBuf::from("/usr"),
-            PathBuf::from("/lib"),
-        ],
+        read_paths,
         write_paths,
         exec_paths: vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")],
         network_mode: NetworkEgressMode::RestrictedCidrs(vec!["127.0.0.1/32".to_string()]),
@@ -86,6 +121,10 @@ pub fn build_sentinel_sandbox_policy(cfg: &SentinelSandboxConfig) -> EffectiveSa
         max_cpu_cores: cfg.max_cpu_cores,
         cpu_affinity_mask: Some(0x00FF),
         require_set_ai_thread: false,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        selinux_exec_context: None,
+        strict_write_paths: false,
     }
 }
 
@@ -93,44 +132,131 @@ pub fn build_sentinel_sandbox_policy(cfg: &SentinelSandboxConfig) -> EffectiveSa
 pub fn apply_sentinel_startup_sandbox(
     cfg: &SentinelSandboxConfig,
 ) -> Result<SandboxExecutionPlan, SentinelError> {
+    let (plan, _) = apply_sentinel_startup_sandbox_report(cfg)?;
+    Ok(plan)
+}
+
+/// Validates and applies startup self-confinement (`RLIMIT_MEMLOCK`, host MAC posture check,
+/// `PR_SET_NO_NEW_PRIVS`, and Landlock), returning both [`SandboxExecutionPlan`] and
+/// [`DaemonSandboxReport`].
+pub fn apply_sentinel_startup_sandbox_report(
+    cfg: &SentinelSandboxConfig,
+) -> Result<(SandboxExecutionPlan, DaemonSandboxReport), SentinelError> {
     let policy = build_sentinel_sandbox_policy(cfg);
     let sandbox = KernelSandbox::new();
     let argv = vec![OsString::from("/usr/local/bin/mu-observable-sentinel")];
     let plan = sandbox.build_execution_plan(&policy, &argv)?;
 
-    if cfg.enforce_landlock_on_linux {
-        LandlockRuleBuilder::apply_rules(&plan.landlock_rules)?;
+    let report = if cfg.enforce_landlock_on_linux {
+        let spec = DaemonSandboxSpec {
+            service_name: "mu-observable-sentinel".to_string(),
+            memlock_limit_kb: cfg.memlock_limit_kb,
+            enforce_landlock: true,
+            set_no_new_privs: true,
+            require_selinux: false,
+            require_apparmor: false,
+            read_paths: policy.read_paths.clone(),
+            write_paths: policy.write_paths.clone(),
+            exec_paths: policy.exec_paths.clone(),
+            bind_tcp_ports: Vec::new(),
+            connect_tcp_ports: Vec::new(),
+            scope_abstract_unix: false,
+            scope_signal: false,
+        };
+        apply_daemon_self_sandbox(&spec)?
     } else {
         #[cfg(not(target_os = "linux"))]
         LandlockRuleBuilder::apply_rules(&plan.landlock_rules)?;
-    }
+        let _ = LandlockRuleBuilder::build_rules_from_paths(
+            &policy.read_paths,
+            &policy.write_paths,
+            &policy.exec_paths,
+        )?;
+        DaemonSandboxReport {
+            service_name: "mu-observable-sentinel".to_string(),
+            memlock_bytes: cfg.memlock_limit_kb.saturating_mul(1024),
+            no_new_privs: false,
+            landlock: None,
+            mac_posture: detect_host_mac_posture(),
+        }
+    };
 
-    Ok(plan)
+    Ok((plan, report))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mu_ci_isolation::READ_ACCESS;
+    use mu_ci_isolation::{READ_ACCESS, WRITE_ACCESS};
     use std::path::Path;
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_sentinel_sandbox_plan_is_read_only() {
-        let cfg = SentinelSandboxConfig::default();
-        assert_eq!(cfg.config_dir, Path::new("/etc/mu-observable-sentinel"));
+        let default_cfg = SentinelSandboxConfig::default();
+        assert!(
+            default_cfg.enforce_landlock_on_linux,
+            "SentinelSandboxConfig::default() must enable Landlock by default on Linux"
+        );
+        assert_eq!(
+            default_cfg.config_dir,
+            Path::new("/etc/mu-observable-sentinel")
+        );
+
+        let cfg = SentinelSandboxConfig {
+            kmsg_checkpoint_path: Some(PathBuf::from("/var/lib/mu-observable-sentinel/kmsg.ckpt")),
+            enforce_landlock_on_linux: false,
+            ..default_cfg
+        };
         let policy = build_sentinel_sandbox_policy(&cfg);
-        assert!(policy.write_paths.is_empty());
+        assert_eq!(
+            policy.write_paths,
+            vec![
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/lib/mu-observable-sentinel")
+            ]
+        );
         assert_eq!(policy.memlock_limit_kb, 65_536);
-        assert!(policy
-            .read_paths
-            .contains(&PathBuf::from("/etc/mu-observable-sentinel")));
-        let plan = apply_sentinel_startup_sandbox(&cfg).expect("valid sandbox plan");
+        for expected_ro in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/ssl",
+            "/etc/musentinel",
+            "/etc/mu-observable-sentinel",
+            "/etc/muobserve-collector/tls",
+            "/lib",
+            "/lib64",
+            "/usr",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/run/systemd/journal",
+            "/var/log/journal",
+        ] {
+            assert!(
+                policy.read_paths.contains(&PathBuf::from(expected_ro)),
+                "missing read_path {expected_ro}"
+            );
+        }
+
+        let (plan, report) =
+            apply_sentinel_startup_sandbox_report(&cfg).expect("valid sandbox plan");
         assert!(!plan.landlock_rules.is_empty());
+        assert_eq!(report.service_name, "mu-observable-sentinel");
+        assert!(report.landlock.is_none());
+
         let cfg_rule = plan
             .landlock_rules
             .iter()
             .find(|r| r.path == Path::new("/etc/mu-observable-sentinel"))
             .expect("/etc/mu-observable-sentinel Landlock rule");
         assert_eq!(cfg_rule.access_mask, READ_ACCESS);
+
+        let ckpt_rule = plan
+            .landlock_rules
+            .iter()
+            .find(|r| r.path == Path::new("/var/lib/mu-observable-sentinel"))
+            .expect("kmsg checkpoint parent Landlock rule");
+        assert_eq!(ckpt_rule.access_mask, WRITE_ACCESS);
     }
 }

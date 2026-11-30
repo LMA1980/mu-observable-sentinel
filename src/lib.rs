@@ -27,17 +27,20 @@ pub use config::{
     DEFAULT_DISK_AWAIT_WARN_MS, DEFAULT_KMSG_SEEK_TO_TAIL, DEFAULT_POLL_INTERVAL_SECS,
     DEFAULT_PSI_CRITICAL_PCT, DEFAULT_PSI_PERSISTENCE_SAMPLES, DEFAULT_PSI_WARN_PCT,
     DEFAULT_RUNAWAY_SECS, DEFAULT_SENTINEL_CHECKPOINT_PATH, DEFAULT_SENTINEL_STATE_DIR,
+    DEFAULT_SENTINEL_TLS_CA_PATH, DEFAULT_SENTINEL_TLS_CERT_PATH, DEFAULT_SENTINEL_TLS_KEY_PATH,
+    LEGACY_COLLECTOR_TLS_CA_PATH, LEGACY_COLLECTOR_TLS_CERT_PATH, LEGACY_COLLECTOR_TLS_KEY_PATH,
     LEGACY_SENTINEL_CHECKPOINT_PATH, LEGACY_SENTINEL_MUOBSERVE_CHECKPOINT_PATH,
     SENTINEL_SERVICE_NAME,
 };
-pub use emitter::CollectorArrowEmitter;
+pub use emitter::{build_emitter_tls_client_config, CollectorArrowEmitter};
 pub use error::SentinelError;
 pub use kmsg::{
     classify_kmsg_body, load_kmsg_checkpoint, open_kmsg_reader, parse_kmsg_line, read_boot_id,
     save_kmsg_checkpoint, stream_kmsg_lines, KmsgCategory, KmsgCheckpoint, KmsgRecord,
 };
 pub use process_watchdog::{
-    is_active_runaway_state, is_watched_build_comm, parse_proc_stat_starttime, parse_uptime_ticks,
+    collect_host_mac_metrics, host_mac_posture_to_metrics, is_active_runaway_state,
+    is_watched_build_comm, parse_proc_stat_starttime, parse_uptime_ticks,
     runaway_processes_to_logs, scan_runaway_processes, RunawayAlertTracker, RunawayProcessInfo,
     DEFAULT_CLK_TCK,
 };
@@ -48,9 +51,9 @@ pub use psi::{
     PsiWindow, PF_KTHREAD,
 };
 pub use sandbox::{
-    apply_sentinel_startup_sandbox, build_sentinel_sandbox_policy, SentinelSandboxConfig,
-    DEFAULT_SENTINEL_CONFIG_DIR, LEGACY_SENTINEL_MUOBSERVE_CONFIG_DIR,
-    LEGACY_SENTINEL_MUSENTINEL_CONFIG_DIR,
+    apply_sentinel_startup_sandbox, apply_sentinel_startup_sandbox_report,
+    build_sentinel_sandbox_policy, SentinelSandboxConfig, DEFAULT_SENTINEL_CONFIG_DIR,
+    LEGACY_SENTINEL_MUOBSERVE_CONFIG_DIR, LEGACY_SENTINEL_MUSENTINEL_CONFIG_DIR,
 };
 pub use storage::{
     btrfs_errors_to_telemetry, compute_disk_latency_deltas, disk_deltas_to_telemetry,
@@ -216,6 +219,13 @@ impl HostSentinelCollector {
         logs.extend(runaway_processes_to_logs(
             &due_runaways,
             &self.cfg.node_id,
+            ts_nano,
+        ));
+
+        // 6. Host LSM / SELinux / AppArmor confinement posture telemetry
+        metrics.extend(collect_host_mac_metrics(
+            &self.cfg.node_id,
+            &self.cfg.arch,
             ts_nano,
         ));
 

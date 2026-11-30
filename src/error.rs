@@ -24,4 +24,8 @@ pub enum SentinelError {
     /// HTTP collector endpoint rejected or failed an ingestion request.
     #[error("Collector HTTP ingestion error ({status}): {detail}")]
     CollectorHttp { status: u16, detail: String },
+
+    /// Mutual TLS configuration or handshake failure.
+    #[error("TLS / mTLS error: {0}")]
+    Tls(String),
 }

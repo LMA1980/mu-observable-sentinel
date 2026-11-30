@@ -415,9 +415,12 @@ fn smoke_config_enforces_fail_closed_credentials_and_sandbox_readiness() {
     )]);
     assert!(SmokeConfig::from_lookup(|k| partial.get(k).cloned()).is_err());
 
-    // Validate MuIsolation KernelSandbox startup plan
-    let plan = apply_sentinel_startup_sandbox(&SentinelSandboxConfig::default())
-        .expect("sentinel startup sandbox plan");
+    // Validate MuIsolation KernelSandbox startup plan without mutating the test runner process
+    let plan = apply_sentinel_startup_sandbox(&SentinelSandboxConfig {
+        enforce_landlock_on_linux: false,
+        ..SentinelSandboxConfig::default()
+    })
+    .expect("sentinel startup sandbox plan");
     assert!(!plan.landlock_rules.is_empty());
 }
 
