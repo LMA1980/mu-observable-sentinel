@@ -19,6 +19,14 @@ pub const LEGACY_SENTINEL_MUOBSERVE_CHECKPOINT_PATH: &str = "/var/lib/muobserve-
 /// Legacy `musentinel` checkpoint path retained for on-disk fallback.
 pub const LEGACY_SENTINEL_CHECKPOINT_PATH: &str = "/var/lib/musentinel/kmsg.ckpt";
 
+/// Canonical and legacy `step-ca` mTLS credential paths for `CollectorArrowEmitter`.
+pub const DEFAULT_SENTINEL_TLS_CA_PATH: &str = "/etc/mu-observable-sentinel/tls/ca.crt";
+pub const LEGACY_COLLECTOR_TLS_CA_PATH: &str = "/etc/muobserve-collector/tls/ca.crt";
+pub const DEFAULT_SENTINEL_TLS_CERT_PATH: &str = "/etc/mu-observable-sentinel/tls/client.crt";
+pub const LEGACY_COLLECTOR_TLS_CERT_PATH: &str = "/etc/muobserve-collector/tls/client.crt";
+pub const DEFAULT_SENTINEL_TLS_KEY_PATH: &str = "/etc/mu-observable-sentinel/tls/client.key";
+pub const LEGACY_COLLECTOR_TLS_KEY_PATH: &str = "/etc/muobserve-collector/tls/client.key";
+
 /// Default local `MuObserve-collector` HTTP base URL.
 pub const DEFAULT_COLLECTOR_URL: &str = "http://127.0.0.1:4318";
 
@@ -82,6 +90,12 @@ pub struct SentinelConfig {
     pub enforce_landlock_on_linux: bool,
     /// Configuration directory allowlisted for read-only Landlock access (`MU_OBSERVABLE_SENTINEL_CONFIG_DIR`).
     pub config_dir: PathBuf,
+    /// Path to `step-ca` root CA certificate PEM for `https://` collector mTLS (`MU_OBSERVABLE_SENTINEL_TLS_CA`).
+    pub tls_ca_path: PathBuf,
+    /// Path to client certificate PEM for `https://` collector mTLS (`MU_OBSERVABLE_SENTINEL_TLS_CERT`).
+    pub tls_cert_path: PathBuf,
+    /// Path to client private key PEM for `https://` collector mTLS (`MU_OBSERVABLE_SENTINEL_TLS_KEY`).
+    pub tls_key_path: PathBuf,
 }
 
 impl Default for SentinelConfig {
@@ -107,8 +121,20 @@ impl Default for SentinelConfig {
             kmsg_path: PathBuf::from("/dev/kmsg"),
             kmsg_seek_to_tail: DEFAULT_KMSG_SEEK_TO_TAIL,
             kmsg_checkpoint_path: None,
-            enforce_landlock_on_linux: false,
+            enforce_landlock_on_linux: true,
             config_dir: PathBuf::from(DEFAULT_SENTINEL_CONFIG_DIR),
+            tls_ca_path: resolve_preferred_path_chain(
+                Path::new(DEFAULT_SENTINEL_TLS_CA_PATH),
+                &[Path::new(LEGACY_COLLECTOR_TLS_CA_PATH)],
+            ),
+            tls_cert_path: resolve_preferred_path_chain(
+                Path::new(DEFAULT_SENTINEL_TLS_CERT_PATH),
+                &[Path::new(LEGACY_COLLECTOR_TLS_CERT_PATH)],
+            ),
+            tls_key_path: resolve_preferred_path_chain(
+                Path::new(DEFAULT_SENTINEL_TLS_KEY_PATH),
+                &[Path::new(LEGACY_COLLECTOR_TLS_KEY_PATH)],
+            ),
         }
     }
 }
@@ -346,6 +372,39 @@ impl SentinelConfig {
         ) {
             cfg.config_dir = PathBuf::from(config_dir);
         }
+        if let Some(tls_ca) = env_var_first_with(
+            &[
+                "MU_OBSERVABLE_SENTINEL_TLS_CA",
+                "MUSENTINEL_TLS_CA",
+                "MUOBSERVE_TLS_CA",
+                "MUOBSERVE_CA_CERT",
+            ],
+            &mut lookup,
+        ) {
+            cfg.tls_ca_path = PathBuf::from(tls_ca);
+        }
+        if let Some(tls_cert) = env_var_first_with(
+            &[
+                "MU_OBSERVABLE_SENTINEL_TLS_CERT",
+                "MUSENTINEL_TLS_CERT",
+                "MUOBSERVE_TLS_CERT",
+                "MUOBSERVE_CLIENT_CERT",
+            ],
+            &mut lookup,
+        ) {
+            cfg.tls_cert_path = PathBuf::from(tls_cert);
+        }
+        if let Some(tls_key) = env_var_first_with(
+            &[
+                "MU_OBSERVABLE_SENTINEL_TLS_KEY",
+                "MUSENTINEL_TLS_KEY",
+                "MUOBSERVE_TLS_KEY",
+                "MUOBSERVE_CLIENT_KEY",
+            ],
+            &mut lookup,
+        ) {
+            cfg.tls_key_path = PathBuf::from(tls_key);
+        }
         cfg
     }
 }
@@ -367,7 +426,20 @@ mod tests {
         assert_eq!(cfg.alert_cooldown_secs, 300);
         assert!(cfg.kmsg_seek_to_tail);
         assert!(cfg.kmsg_checkpoint_path.is_none());
+        assert!(cfg.enforce_landlock_on_linux);
         assert_eq!(cfg.config_dir, PathBuf::from("/etc/mu-observable-sentinel"));
+        assert!(
+            cfg.tls_ca_path == Path::new(DEFAULT_SENTINEL_TLS_CA_PATH)
+                || cfg.tls_ca_path == Path::new(LEGACY_COLLECTOR_TLS_CA_PATH)
+        );
+        assert!(
+            cfg.tls_cert_path == Path::new(DEFAULT_SENTINEL_TLS_CERT_PATH)
+                || cfg.tls_cert_path == Path::new(LEGACY_COLLECTOR_TLS_CERT_PATH)
+        );
+        assert!(
+            cfg.tls_key_path == Path::new(DEFAULT_SENTINEL_TLS_KEY_PATH)
+                || cfg.tls_key_path == Path::new(LEGACY_COLLECTOR_TLS_KEY_PATH)
+        );
     }
 
     #[test]
