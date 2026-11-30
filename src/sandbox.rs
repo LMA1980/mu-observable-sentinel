@@ -72,30 +72,45 @@ fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+fn is_path_traversable(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
 /// Builds the [`EffectiveSandboxPolicy`] for `mu-observable-sentinel` allowlisting
 /// `/proc`, `/sys`, `/dev`, resolver/TLS/journal paths, `/etc/mu-observable-sentinel`,
 /// `/tmp`, and `kmsg_checkpoint_path` parent.
 #[must_use]
 pub fn build_sentinel_sandbox_policy(cfg: &SentinelSandboxConfig) -> EffectiveSandboxPolicy {
-    let mut read_paths = vec![
-        normalize_absolute_path(&cfg.config_dir),
-        PathBuf::from("/etc/resolv.conf"),
-        PathBuf::from("/etc/hosts"),
-        PathBuf::from("/etc/ssl"),
-        PathBuf::from("/etc/musentinel"),
-        PathBuf::from("/etc/mu-observable-sentinel"),
-        PathBuf::from("/etc/muobserve-collector/tls"),
-        PathBuf::from("/lib"),
-        PathBuf::from("/lib64"),
-        PathBuf::from("/usr"),
-        PathBuf::from("/dev"),
-        PathBuf::from("/proc"),
-        PathBuf::from("/sys"),
-        PathBuf::from("/run/systemd/journal"),
-        PathBuf::from("/var/log/journal"),
-    ];
+    let mut read_paths = vec![normalize_absolute_path(&cfg.config_dir)];
+    for candidate in [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/ssl",
+        "/etc/musentinel",
+        "/etc/mu-observable-sentinel",
+        "/etc/muobserve-collector/tls",
+        "/lib",
+        "/lib64",
+        "/usr",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run/systemd/journal",
+        "/var/log/journal",
+    ] {
+        let p = Path::new(candidate);
+        if is_path_traversable(p) {
+            push_unique_path(&mut read_paths, p.to_path_buf());
+        }
+    }
     if let Some(ref tls_dir) = cfg.tls_dir {
-        push_unique_path(&mut read_paths, normalize_absolute_path(tls_dir));
+        let abs_tls = normalize_absolute_path(tls_dir);
+        if is_path_traversable(&abs_tls) {
+            push_unique_path(&mut read_paths, abs_tls);
+        }
     }
 
     let mut write_paths = vec![PathBuf::from("/tmp")];
@@ -233,10 +248,12 @@ mod tests {
             "/run/systemd/journal",
             "/var/log/journal",
         ] {
-            assert!(
-                policy.read_paths.contains(&PathBuf::from(expected_ro)),
-                "missing read_path {expected_ro}"
-            );
+            if is_path_traversable(Path::new(expected_ro)) {
+                assert!(
+                    policy.read_paths.contains(&PathBuf::from(expected_ro)),
+                    "missing read_path {expected_ro}"
+                );
+            }
         }
 
         let (plan, report) =

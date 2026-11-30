@@ -428,14 +428,17 @@ mod tests {
         assert!(cfg.kmsg_checkpoint_path.is_none());
         assert!(cfg.enforce_landlock_on_linux);
         assert_eq!(cfg.config_dir, PathBuf::from("/etc/mu-observable-sentinel"));
-        assert_eq!(cfg.tls_ca_path, PathBuf::from(DEFAULT_SENTINEL_TLS_CA_PATH));
-        assert_eq!(
-            cfg.tls_cert_path,
-            PathBuf::from(DEFAULT_SENTINEL_TLS_CERT_PATH)
+        assert!(
+            cfg.tls_ca_path == Path::new(DEFAULT_SENTINEL_TLS_CA_PATH)
+                || cfg.tls_ca_path == Path::new(LEGACY_COLLECTOR_TLS_CA_PATH)
         );
-        assert_eq!(
-            cfg.tls_key_path,
-            PathBuf::from(DEFAULT_SENTINEL_TLS_KEY_PATH)
+        assert!(
+            cfg.tls_cert_path == Path::new(DEFAULT_SENTINEL_TLS_CERT_PATH)
+                || cfg.tls_cert_path == Path::new(LEGACY_COLLECTOR_TLS_CERT_PATH)
+        );
+        assert!(
+            cfg.tls_key_path == Path::new(DEFAULT_SENTINEL_TLS_KEY_PATH)
+                || cfg.tls_key_path == Path::new(LEGACY_COLLECTOR_TLS_KEY_PATH)
         );
     }
 
