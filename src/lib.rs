@@ -15,6 +15,7 @@ pub mod config;
 pub mod emitter;
 pub mod error;
 pub mod kmsg;
+pub mod logbert;
 pub mod process_watchdog;
 pub mod psi;
 pub mod sandbox;
@@ -37,6 +38,12 @@ pub use error::SentinelError;
 pub use kmsg::{
     classify_kmsg_body, load_kmsg_checkpoint, open_kmsg_reader, parse_kmsg_line, read_boot_id,
     save_kmsg_checkpoint, stream_kmsg_lines, KmsgCategory, KmsgCheckpoint, KmsgRecord,
+};
+pub use logbert::{
+    is_fault_log_key, is_sandbox_denial_message, normalize_kmsg_log_key, LogbertConfig,
+    LogbertSequenceScorer, LogbertSourceStream, DEFAULT_LOGBERT_COOLDOWN_MS,
+    DEFAULT_LOGBERT_PERSISTENCE_SAMPLES, DEFAULT_LOGBERT_THRESHOLD, DEFAULT_LOGBERT_WINDOW_SIZE,
+    MAX_LOGBERT_VOCAB_SIZE, MAX_LOGBERT_WINDOW_SIZE,
 };
 pub use process_watchdog::{
     collect_host_mac_metrics, host_mac_posture_to_metrics, is_active_runaway_state,
@@ -86,6 +93,7 @@ pub struct HostSentinelCollector {
     prev_diskstats: HashMap<String, DiskStatsCounter>,
     psi_tracker: PsiAlertTracker,
     runaway_tracker: RunawayAlertTracker,
+    logbert_scorer: LogbertSequenceScorer,
     elapsed_total_ms: u64,
     last_kmsg_seq: Option<u64>,
     boot_id: Option<String>,
@@ -108,6 +116,11 @@ impl HostSentinelCollector {
                 cooldown_ms,
             ),
             runaway_tracker: RunawayAlertTracker::new(),
+            logbert_scorer: LogbertSequenceScorer::new(LogbertConfig {
+                persistence_samples: cfg.psi_persistence_samples.max(1),
+                cooldown_ms,
+                ..LogbertConfig::default()
+            }),
             elapsed_total_ms: 0,
             last_kmsg_seq,
             boot_id,
@@ -163,6 +176,41 @@ impl HostSentinelCollector {
             now_unix_nano: ts_nano,
         }) {
             logs.push(alert);
+            if let Some(ev) = self.logbert_scorer.observe(
+                "psi.io_high",
+                LogbertSourceStream::Psi,
+                &self.cfg.node_id,
+                self.elapsed_total_ms,
+                ts_nano,
+            ) {
+                logs.push(ev.to_otel_log_entry());
+            }
+        } else if io_psi
+            .as_ref()
+            .is_some_and(|s| s.some.avg10 >= self.cfg.psi_warn_pct)
+        {
+            if let Some(ev) = self.logbert_scorer.observe(
+                "psi.io_high",
+                LogbertSourceStream::Psi,
+                &self.cfg.node_id,
+                self.elapsed_total_ms,
+                ts_nano,
+            ) {
+                logs.push(ev.to_otel_log_entry());
+            }
+        } else if mem_psi
+            .as_ref()
+            .is_some_and(|s| s.some.avg10 >= self.cfg.psi_warn_pct)
+        {
+            if let Some(ev) = self.logbert_scorer.observe(
+                "psi.memory_high",
+                LogbertSourceStream::Psi,
+                &self.cfg.node_id,
+                self.elapsed_total_ms,
+                ts_nano,
+            ) {
+                logs.push(ev.to_otel_log_entry());
+            }
         }
 
         // 2. Block I/O latency (/proc/diskstats)
@@ -245,6 +293,21 @@ impl HostSentinelCollector {
                     self.last_kmsg_seq = Some(rec.seq);
                     if rec.is_actionable() {
                         out.push(rec.to_otel_log(&self.cfg.node_id, ts_nano));
+                    }
+                    let key = normalize_kmsg_log_key(&rec.message);
+                    let src = if key.starts_with("sandbox.") {
+                        LogbertSourceStream::SandboxDenial
+                    } else {
+                        LogbertSourceStream::Kmsg
+                    };
+                    if let Some(ev) = self.logbert_scorer.observe(
+                        &key,
+                        src,
+                        &self.cfg.node_id,
+                        self.elapsed_total_ms,
+                        ts_nano,
+                    ) {
+                        out.push(ev.to_otel_log_entry());
                     }
                 }
             }
