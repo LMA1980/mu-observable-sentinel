@@ -1,5 +1,6 @@
 //! `MuIsolation` `KernelSandbox` startup confinement for `MuSentinel`.
 
+use crate::config::normalize_host_arch;
 use crate::error::SentinelError;
 use mu_ci_isolation::{
     apply_daemon_self_sandbox, detect_host_mac_posture, DaemonSandboxReport, DaemonSandboxSpec,
@@ -35,12 +36,7 @@ pub struct SentinelSandboxConfig {
 
 impl Default for SentinelSandboxConfig {
     fn default() -> Self {
-        let host_arch = std::env::consts::ARCH;
-        let arch = if matches!(host_arch, "x86_64" | "riscv64" | "riscv64gc") {
-            host_arch.to_string()
-        } else {
-            "riscv64gc".to_string()
-        };
+        let arch = normalize_host_arch(std::env::consts::ARCH);
         Self {
             node_id: "worker-node".to_string(),
             arch,
@@ -224,6 +220,7 @@ mod tests {
             ..default_cfg
         };
         let policy = build_sentinel_sandbox_policy(&cfg);
+        assert_eq!(policy.arch, cfg.arch);
         assert_eq!(
             policy.write_paths,
             vec![
@@ -275,5 +272,34 @@ mod tests {
             .find(|r| r.path == Path::new("/var/lib/mu-observable-sentinel"))
             .expect("kmsg checkpoint parent Landlock rule");
         assert_eq!(ckpt_rule.access_mask, WRITE_ACCESS);
+    }
+
+    #[test]
+    fn test_sandbox_host_arch_normalization_and_default() {
+        for (raw, expected) in [
+            ("x86_64", "x86_64"),
+            ("aarch64", "aarch64"),
+            ("arm64", "aarch64"),
+            ("riscv64", "riscv64gc"),
+            ("riscv64gc", "riscv64gc"),
+        ] {
+            let normalized = normalize_host_arch(raw);
+            assert_eq!(normalized, expected);
+            let cfg = SentinelSandboxConfig {
+                arch: normalized,
+                ..SentinelSandboxConfig::default()
+            };
+            assert_eq!(cfg.arch, expected);
+        }
+
+        assert_eq!(normalize_host_arch("  loongarch64  "), "loongarch64");
+        assert_eq!(normalize_host_arch(""), "riscv64gc");
+        assert_eq!(normalize_host_arch("   "), "riscv64gc");
+
+        let default_cfg = SentinelSandboxConfig::default();
+        assert_eq!(
+            default_cfg.arch,
+            normalize_host_arch(std::env::consts::ARCH)
+        );
     }
 }

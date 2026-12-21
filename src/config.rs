@@ -60,7 +60,7 @@ pub const DEFAULT_KMSG_SEEK_TO_TAIL: bool = true;
 pub struct SentinelConfig {
     /// Node identifier reported in `OtelMetricEntry` and `OtelLogEntry` (`MU_OBSERVABLE_SENTINEL_NODE_ID`).
     pub node_id: String,
-    /// Host CPU architecture (`x86_64` or `riscv64gc`).
+    /// Host CPU architecture (for example `x86_64`, `aarch64`, or `riscv64gc`).
     pub arch: String,
     /// Base URL for `mu-observable-collector` (`MU_OBSERVABLE_SENTINEL_COLLECTOR_URL`).
     pub collector_url: String,
@@ -98,14 +98,20 @@ pub struct SentinelConfig {
     pub tls_key_path: PathBuf,
 }
 
+/// Normalizes a raw host CPU architecture string for telemetry and sandbox policies.
+pub(crate) fn normalize_host_arch(raw: &str) -> String {
+    match raw.trim() {
+        "" => "riscv64gc".to_string(),
+        "x86_64" => "x86_64".to_string(),
+        "aarch64" | "arm64" => "aarch64".to_string(),
+        "riscv64" | "riscv64gc" => "riscv64gc".to_string(),
+        other => other.to_string(),
+    }
+}
+
 impl Default for SentinelConfig {
     fn default() -> Self {
-        let host_arch = std::env::consts::ARCH;
-        let arch = if matches!(host_arch, "x86_64" | "riscv64" | "riscv64gc") {
-            host_arch.to_string()
-        } else {
-            "riscv64gc".to_string()
-        };
+        let arch = normalize_host_arch(std::env::consts::ARCH);
         Self {
             node_id: "worker-node".to_string(),
             arch,
@@ -538,5 +544,21 @@ mod tests {
         );
         assert!(cfg.enforce_landlock_on_linux);
         assert_eq!(cfg.config_dir, PathBuf::from("/etc/mu-observable-sentinel"));
+    }
+
+    #[test]
+    fn test_normalize_host_arch_and_default() {
+        assert_eq!(normalize_host_arch("x86_64"), "x86_64");
+        assert_eq!(normalize_host_arch("aarch64"), "aarch64");
+        assert_eq!(normalize_host_arch("arm64"), "aarch64");
+        assert_eq!(normalize_host_arch("riscv64"), "riscv64gc");
+        assert_eq!(normalize_host_arch("riscv64gc"), "riscv64gc");
+        assert_eq!(normalize_host_arch("  arm64  "), "aarch64");
+        assert_eq!(normalize_host_arch("  s390x  "), "s390x");
+        assert_eq!(normalize_host_arch(""), "riscv64gc");
+        assert_eq!(normalize_host_arch("   "), "riscv64gc");
+
+        let cfg = SentinelConfig::default();
+        assert_eq!(cfg.arch, normalize_host_arch(std::env::consts::ARCH));
     }
 }
